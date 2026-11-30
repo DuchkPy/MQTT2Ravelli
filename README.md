@@ -52,11 +52,10 @@ So with this project, you will be able to replace the remote control, to drive t
 - 1x Diode (D1): 1N4148
 - 1x Transistor (Q1): 2N2222
 - 1x Resistance (R1): 10 kΩ
-- 1x Resistance (R2): 1 kΩ (74ACT00 version)
+- 1x Resistance (R2): 1 kΩ (in series with the output of the gate that drives D1)
 - 1x Resistance (R3): 47 kΩ (pull-up on the collector of Q1: to 3V3 with the HCF4001BE, to 5 V with the 74ACT00)
-- HCF4001BE version only: 1x Resistance (R2): 1 kΩ in series with the output of the gate that drives D1
 - 74ACT00 version only: 1x Resistance (R4): 2.2 kΩ and 1x Resistance (R5): 3.3 kΩ (divider 5 V -> 3 V on `ESP_IN`)
-- 1x Capacitor (C1): 100 nF ceramic (decoupling of the 74ACT00)
+- 1x Capacitor (C1): 100 nF ceramic (decoupling of the logic IC)
 - 1x Capacitor (C2): 100 to 470 µF / 10 V (optional, close to the ESP)
 - 1x logic IC, one of: HCF4001BE (4x NOR, powered from 3.3 V, schematic of commit 4328416) or 74ACT00 / 74HCT00 (4x NAND, powered from 5 V, latest schematic). Both are used as two non-inverting buffers (not tested yet)
 - 1x ESP8266, Wemos D1 mini or NodeMCU (not tested yet)
