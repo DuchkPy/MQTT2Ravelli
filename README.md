@@ -38,6 +38,8 @@ So with this project, you will be able to replace the remote control, to drive t
 3. `ElectronicTemperature` return incorrect temperature (wrong byte read, value now divided by 2: fixed in the sketch, to be confirmed on a stove)
 
 # Schematic:
+Editable source (EasyEDA): [Documentation/EasyEDA/SCH_Mqtt2Ravelli.json](./Documentation/EasyEDA/SCH_Mqtt2Ravelli.json) (HCF4001BE version, includes the changes of WIRING_FIXES.md). The picture below is the previous state.
+
 ![Circuit](./Documentation/img/Circuit.png?raw=true)
 
 **The picture does not include yet the changes listed in [Documentation/WIRING_FIXES.md](./Documentation/WIRING_FIXES.md)** (pull-up on the collector of Q1, decoupling capacitor, and a divider on `ESP_IN` for the 5 V 74ACT00 version). It also explains how to build the board with an HCF4001BE powered from 3.3 V instead of the 74ACT00. Please read it before building.
@@ -60,7 +62,7 @@ So with this project, you will be able to replace the remote control, to drive t
 - 1x logic IC, one of: HCF4001BE (4x NOR, powered from 3.3 V, schematic of commit 4328416) or 74ACT00 / 74HCT00 (4x NAND, powered from 5 V, latest schematic). Both are used as two non-inverting buffers (not tested yet)
 - 1x ESP8266, Wemos D1 mini or NodeMCU (not tested yet)
 - 1x 3 wire connector if on a proto board
-- Optional hopper level sensor: 1x HC-SR04 (5 V) with a 2.2 kΩ / 3.3 kΩ divider on its ECHO pin (see WIRING_FIXES.md)
+- Optional hopper level sensor: 1x HC-SR04 (5 V), 1x JST XH 4 pins (J2), 1x Resistance (R6): 2.2 kΩ and 1x Resistance (R7): 3.3 kΩ (divider on its ECHO pin, see WIRING_FIXES.md)
 
 # Not yet implemented:
 - chrono thermostat
