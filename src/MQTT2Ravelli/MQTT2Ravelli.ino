@@ -292,6 +292,19 @@ uint8_t ReadBytes(uint8_t buf[], uint8_t n, uint16_t timeout_ms) {
   return got;
 }
 
+// The line is shared, so depending on the hardware the ESP may or may not hear its own bytes
+// (with the Q1 / R1 / D1 front end the transistor can stay off while the ESP transmits).
+// A request starts with 0x21 and a reply with 0x11, so the first byte received tells which case we are in.
+// Waits for the first byte, drops the echo if there is one, and leaves a reply untouched. Returns true if an echo was dropped.
+bool SkipEcho(uint8_t Query[], uint8_t QueryL) {
+  uint32_t start = millis();
+  while (Serial.available() == 0 && (millis() - start) < SERIAL_TIMEOUT_MS) yield();
+  if (Serial.available() == 0 || Serial.peek() != Query[0]) return false; // nothing heard, or already the reply
+  uint8_t Echo[QueryL];
+  ReadBytes(Echo, QueryL, SERIAL_TIMEOUT_MS);
+  return true;
+}
+
 // Parse a hexadecimal frame received by MQTT. Two formats are accepted:
 //   - contiguous pairs: "21000701C84C" (even number of digits, upper or lower case)
 //   - separated bytes:  "21_0_7_1_c8_4c_" (the format of the /Tx and /Rx topics, 1 or 2 digits per byte,
@@ -389,10 +402,10 @@ void VarQuery_FixReply(uint8_t Query[], uint8_t QueryL, uint8_t TReply[], uint8_
   Serial.write(Query, QueryL);
   Serial.flush();
 
-  // Read back what we sent (the line is shared, so the ESP hears itself)
-  uint8_t EchoL = ReadBytes(ReceivedHexa, QueryL, SERIAL_TIMEOUT_MS);
-  for (uint8_t i = 0; i < EchoL; i++) {
-    ValTemp_tx.concat(String(ReceivedHexa[i], HEX));
+  // Drop the echo of our own bytes if the hardware gives one, and publish what was sent
+  SkipEcho(Query, QueryL);
+  for (uint8_t i = 0; i < QueryL; i++) {
+    ValTemp_tx.concat(String(Query[i], HEX));
     ValTemp_tx.concat("_");
   }
   // The debug topic is chosen from the query itself (known), not from the echo (may be corrupted)
@@ -445,11 +458,12 @@ void FixQuery_VarReply(uint8_t Query[], uint8_t QueryL, uint8_t ReplyL) {
   // Purge remaining data on buffer
   while (Serial.available() > 0) Serial.read();
 
-  // Send query to stove, then wait for the echo + the reply (instead of a blind delay)
+  // Send query to stove, drop the echo (if any), then wait for the whole reply (instead of a blind delay)
   Serial.write(Query, QueryL);
   Serial.flush();
+  SkipEcho(Query, QueryL);
   uint32_t start = millis();
-  while (Serial.available() < (int)(QueryL + ReplyL) && (millis() - start) < SERIAL_TIMEOUT_MS) yield();
+  while (Serial.available() < (int)ReplyL && (millis() - start) < SERIAL_TIMEOUT_MS) yield();
 }
 
 // Function to send a known message and receive a known reply
@@ -479,10 +493,10 @@ void FixQuery_FixReply(uint8_t Query[], uint8_t QueryL, uint8_t TReply[], uint8_
   Serial.write(Query, QueryL);
   Serial.flush();
 
-  // Read back what we sent (the line is shared, so the ESP hears itself)
-  uint8_t EchoL = ReadBytes(ReceivedHexa, QueryL, SERIAL_TIMEOUT_MS);
-  for (uint8_t i = 0; i < EchoL; i++) {
-    ValTemp_tx.concat(String(ReceivedHexa[i], HEX));
+  // Drop the echo of our own bytes if the hardware gives one, and publish what was sent
+  SkipEcho(Query, QueryL);
+  for (uint8_t i = 0; i < QueryL; i++) {
+    ValTemp_tx.concat(String(Query[i], HEX));
     ValTemp_tx.concat("_");
   }
   client.publish(TxTopic, ValTemp_tx.c_str()); //for testing only
@@ -577,9 +591,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
     client.publish(topic_ScrewLoading_TX, ValTemp_tx_call.c_str()); //for testing only
@@ -614,9 +627,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
     client.publish(topic_StoveStatus_TX, ValTemp_tx_call.c_str()); //for testing only
@@ -746,9 +758,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -772,9 +783,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -799,9 +809,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -826,9 +835,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -853,9 +861,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
     client.publish(topic_ScrewLoadingRemaining_TX, ValTemp_tx_call.c_str()); //for testing only
@@ -878,9 +885,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -905,9 +911,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -932,9 +937,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -959,9 +963,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -986,9 +989,8 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t Reply[sizeof(TheoricalReply)];
 
     FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -1028,10 +1030,10 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
   Serial.write(CustomCmnd, CustomLen);
   Serial.flush();
 
-  // Read what you sent
-  uint8_t EchoL = ReadBytes(CustomResp, CustomLen, SERIAL_TIMEOUT_MS);
-  for (uint8_t i = 0; i < EchoL; i++){
-    ValTempCustTx.concat(String(CustomResp[i], HEX));
+  // Drop the echo if the hardware gives one, and publish what was sent
+  SkipEcho(CustomCmnd, CustomLen);
+  for (uint8_t i = 0; i < CustomLen; i++){
+    ValTempCustTx.concat(String(CustomCmnd[i], HEX));
     ValTempCustTx.concat("_");
   }
   client.publish(topic_Custom_Serial_TX, ValTempCustTx.c_str()); //for testing only
