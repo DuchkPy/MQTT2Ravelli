@@ -30,6 +30,7 @@ const uint8_t ECHO_PIN = 14; //GPIO14 of ESP8266==>D5 for D1 mini
 #include "Crc16.h" // CRC16/XMODEM (file name is case-sensitive on Linux/macOS)
 
 const uint16_t SERIAL_TIMEOUT_MS = 500;  // Max wait for bytes coming from the stove
+const uint16_t MQTT_RETRY_MS = 5000;     // Delay between two MQTT connection attempts
 
 const char* topic_EspStatus = "Ravelli/EspStatus";                                    // topic to return indicate ESP status
 const char* topic_OTAStatus = "Ravelli/OtaStatus";                                    // topic to return indicate OTA status
@@ -82,7 +83,7 @@ const char* topic_ScrewLoadingRemaining_Cmnd = "Ravelli/ScrewLoadingRemaining/Cm
 const char* topic_ScrewLoadingRemaining_TX = "Ravelli/ScrewLoadingRemaining/Tx";      // Topic to return messages sent by ESP
 const char* topic_ScrewLoadingRemaining_RX = "Ravelli/ScrewLoadingRemaining/Rx";      // Topic to return messages received by ESP
 const char* topic_PartialCounter = "Ravelli/PartialCounter";                          // Topic to return the counter since last maintenance (hr)
-const char* topic_PartialCounter_Cmnd = "Ravelli/PartialCounter_Cmnd";                // Topic to request the counter since last maintenance (hr)
+const char* topic_PartialCounter_Cmnd = "Ravelli/PartialCounter/Cmnd";                // Topic to request the counter since last maintenance (hr)
 const char* topic_PartialCounter_TX = "Ravelli/PartialCounter/Tx";                    // Topic to return messages sent by ESP
 const char* topic_PartialCounter_RX = "Ravelli/PartialCounter/Rx";                    // Topic to return messages received by ESP
 const char* topic_TotalCounter = "Ravelli/TotalCounter";                              // Topic to return the counter since stove installation (hr)
@@ -204,18 +205,16 @@ void RunOTA() {
   ArduinoOTA.begin();
 }
 
-void connectMQTT() {
-  while (!client.connected()) {
-    if (client.connect("ESPClient", mqtt_username, mqtt_password)) {
-      // Serial.println("MQTT broker connected");
-      client.publish(topic_EspStatus, "Connected!");
-    } else {
-      // Serial.print("failed with state ");
-      // Serial.println(client.state());
-      // Serial.println("New try in 2 seconds");
-      delay(2000);
-    }
+// One attempt to (re)connect to the MQTT broker. Returns true when connected and subscribed.
+// Not blocking any more: loop() retries every MQTT_RETRY_MS, so OTA stays available when the broker is down.
+bool connectMQTT() {
+  if (!client.connect("ESPClient", mqtt_username, mqtt_password)) {
+    // Serial.print("failed with state ");
+    // Serial.println(client.state());
+    return false;
   }
+  // Serial.println("MQTT broker connected");
+  client.publish(topic_EspStatus, "Connected!");
 
   //Esp Manager topics:
   client.subscribe(topic_EspRestart_Cmnd);
@@ -240,6 +239,8 @@ void connectMQTT() {
   client.subscribe(topic_ExhaustTemperature_Cmnd);
   client.subscribe(topic_ElectronicTemperature_Cmnd);
   client.subscribe(topic_Custom_Serial_Cmnd);
+  client.subscribe(topic_HopperLevel_Cmnd); // was missing: the hopper level could never be requested
+  return true;
 }
 
 uint16_t PingSensor() {  // Ultrasonic (Ping) Distance Sensor
@@ -252,25 +253,26 @@ uint16_t PingSensor() {  // Ultrasonic (Ping) Distance Sensor
 
     // End Pulse & Calculate didtance
     //pulseIn output is us, while 0.017 = sound velocity[cm/us] / 2
-    uint16_t distance = pulseIn(ECHO_PIN, HIGH) * 0.017; //[cm]
+    uint16_t distance = pulseIn(ECHO_PIN, HIGH, 25000) * 0.017; // 25 ms timeout (~4 m): returns 0 when no echo, instead of blocking 1 s //[cm]
 
     return distance;
 
 }
 
 void loop() {
-  
-  uint32_t moment = millis();
+  static uint32_t lastMqttTry = 0;
 
-  while (millis() - moment < 500) {
-    ArduinoOTA.handle();
-    yield();
-  }
+  ArduinoOTA.handle();
 
   if (!client.connected()) {
-    connectMQTT();
+    if (millis() - lastMqttTry >= MQTT_RETRY_MS) {
+      lastMqttTry = millis();
+      connectMQTT();
+    }
+  } else {
+    client.loop();
   }
-  client.loop();
+  yield();
 }
 
 
@@ -1049,7 +1051,11 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
   }
   else if (ReqType == topic_HopperLevel_Cmnd) {
     uint16_t cms = PingSensor();
-    client.publish(topic_HopperLevel, String(cms).c_str());
+    if (cms == 0) {
+      client.publish(topic_EspStatus, "ERROR: no echo from hopper sensor");
+    } else {
+      client.publish(topic_HopperLevel, String(cms).c_str());
+    }
     //if (cms > 45 and cms < 70){
     // 
     //}
