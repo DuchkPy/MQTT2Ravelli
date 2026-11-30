@@ -34,11 +34,13 @@ So with this project, you will be able to replace the remote control, to drive t
 
 # Known issues:
 1. The ESP may not start when plugging in the board. Best is to switch off the stove, plug the board then switch on the sotve.
-2. `ExhaustTemperature` return error message
-3. `ElectronicTemperature` return incorrect temperature
+2. `ExhaustTemperature` return error message (the reply is 9 bytes, not 8: fixed in the sketch, to be confirmed on a stove)
+3. `ElectronicTemperature` return incorrect temperature (wrong byte read, value now divided by 2: fixed in the sketch, to be confirmed on a stove)
 
 # Schematic:
 ![Circuit](./Documentation/img/Circuit.png?raw=true)
+
+**The picture does not include yet the changes listed in [Documentation/WIRING_FIXES.md](./Documentation/WIRING_FIXES.md)** (3.3 V divider on `ESP_IN`, decoupling capacitor, pull-up on `STOVE_OUT`). Please read it before building the board.
 
 ## BOM:
 ### Wire harness:
@@ -48,12 +50,17 @@ So with this project, you will be able to replace the remote control, to drive t
 
 ### Board:
 - 1x Diode (D1): 1N4148
-- 1x Transistor (Q1): 2N222
+- 1x Transistor (Q1): 2N2222
 - 1x Resistance (R1): 10 kΩ
 - 1x Resistance (R2): 1 kΩ
+- 1x Resistance (R3): 47 kΩ (pull-up on `STOVE_OUT`, see WIRING_FIXES.md)
+- 1x Resistance (R4): 2.2 kΩ and 1x Resistance (R5): 3.3 kΩ (divider 5 V -> 3 V on `ESP_IN`)
+- 1x Capacitor (C1): 100 nF ceramic (decoupling of the 74ACT00)
+- 1x Capacitor (C2): 100 to 470 µF / 10 V (optional, close to the ESP)
 - 1x NAND gate: 74ACT00, could be replace by a NOR  or NOT GATE  (not tested yet)
 - 1x ESP8266, Wemos D1 mini or NodeMCU (not tested yet)
 - 1x 3 wire connector if on a proto board
+- Optional hopper level sensor: 1x HC-SR04 (5 V) with a 2.2 kΩ / 3.3 kΩ divider on its ECHO pin (see WIRING_FIXES.md)
 
 # Not yet implemented:
 - chrono thermostat
