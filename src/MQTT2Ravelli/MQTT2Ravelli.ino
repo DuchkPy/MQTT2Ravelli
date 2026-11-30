@@ -292,6 +292,53 @@ uint8_t ReadBytes(uint8_t buf[], uint8_t n, uint16_t timeout_ms) {
   return got;
 }
 
+// Parse a hexadecimal frame received by MQTT. Two formats are accepted:
+//   - contiguous pairs: "21000701C84C" (even number of digits, upper or lower case)
+//   - separated bytes:  "21_0_7_1_c8_4c_" (the format of the /Tx and /Rx topics, 1 or 2 digits per byte,
+//                       separators: '_' ' ' ',' ':' '-')
+// Returns the number of bytes written to out[], or -1 if the text is empty, invalid or longer than maxOut.
+int8_t ParseHexFrame(const char *txt, unsigned int len, uint8_t out[], uint8_t maxOut) {
+  // Trim surrounding white space
+  while (len > 0 && (txt[len - 1] == ' ' || txt[len - 1] == '\r' || txt[len - 1] == '\n' || txt[len - 1] == '\t')) len--;
+  while (len > 0 && (*txt == ' ' || *txt == '\r' || *txt == '\n' || *txt == '\t')) { txt++; len--; }
+  if (len == 0) return -1;
+
+  bool separated = false;
+  for (unsigned int i = 0; i < len; i++) {
+    if (txt[i] == '_' || txt[i] == ' ' || txt[i] == ',' || txt[i] == ':' || txt[i] == '-') separated = true;
+  }
+  if (!separated && (len % 2) != 0) return -1;
+
+  uint8_t count = 0;
+  uint8_t digits = 0;   // digits of the current byte
+  uint8_t value = 0;
+  for (unsigned int i = 0; i <= len; i++) {
+    char c = (i < len) ? txt[i] : '_'; // virtual separator to flush the last byte
+    int nibble = -1;
+    if (c >= '0' && c <= '9') nibble = c - '0';
+    else if (c >= 'A' && c <= 'F') nibble = c - 'A' + 10;
+    else if (c >= 'a' && c <= 'f') nibble = c - 'a' + 10;
+
+    if (nibble >= 0) {
+      if (digits == 2) return -1;            // 3 digits in a row in separated mode
+      value = (value << 4) | nibble;
+      digits++;
+      if (!separated && digits == 2) {       // contiguous mode: a byte every 2 digits
+        if (count >= maxOut) return -1;
+        out[count++] = value; value = 0; digits = 0;
+      }
+    } else if (separated && (c == '_' || c == ' ' || c == ',' || c == ':' || c == '-')) {
+      if (digits > 0) {
+        if (count >= maxOut) return -1;
+        out[count++] = value; value = 0; digits = 0;
+      }                                      // empty tokens (leading/double separators) are ignored
+    } else if (i < len) {
+      return -1;                             // invalid character
+    }
+  }
+  return (count > 0) ? (int8_t)count : -1;
+}
+
 // Function to calculate checksum and complete the frame (the last 2 bytes of the frame receive the CRC)
 void GetChkSum(uint8_t frame[], uint8_t length) {
   Crc16 crc;
@@ -962,85 +1009,52 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
   }
   else if (ReqType == topic_Custom_Serial_Cmnd) { // Send Custom Serial Messages
 
-    //add even check on size of ValTemp
-
-    uint8_t CustomCmnd[(sizeof(ValTemp)/2)]; // # of bytes of the commands
-    uint8_t CustomCmndLenght = sizeof(ValTemp)/2;
-    uint8_t CustomRespLenght = 20; // Max # of bytes of the response
-    uint8_t CustomResp[CustomRespLenght]; 
+    const uint8_t CustomRespLenght = 20; // Max # of bytes of the response (and of the command)
+    uint8_t CustomCmnd[CustomRespLenght];
+    uint8_t CustomResp[CustomRespLenght];
     String ValTempCustTx = "";
     String ValTempCustRx = "";
 
-    for(int i=0; i<sizeof(ValTemp); i++){
-      if(i%2 == 0){
-        if(ValTemp[i]=='0') CustomCmnd[i/2] = 0x00;
-        else if(ValTemp[i]=='1') CustomCmnd[i/2] = 0x10;
-        else if(ValTemp[i]=='2') CustomCmnd[i/2] = 0x20;
-        else if(ValTemp[i]=='3') CustomCmnd[i/2] = 0x30;
-        else if(ValTemp[i]=='4') CustomCmnd[i/2] = 0x40;
-        else if(ValTemp[i]=='5') CustomCmnd[i/2] = 0x50;
-        else if(ValTemp[i]=='6') CustomCmnd[i/2] = 0x60;
-        else if(ValTemp[i]=='7') CustomCmnd[i/2] = 0x70;
-        else if(ValTemp[i]=='8') CustomCmnd[i/2] = 0x80;
-        else if(ValTemp[i]=='9') CustomCmnd[i/2] = 0x90;
-        else if(ValTemp[i]=='A') CustomCmnd[i/2] = 0xA0;
-        else if(ValTemp[i]=='B') CustomCmnd[i/2] = 0xB0;
-        else if(ValTemp[i]=='C') CustomCmnd[i/2] = 0xC0;
-        else if(ValTemp[i]=='D') CustomCmnd[i/2] = 0xD0;
-        else if(ValTemp[i]=='E') CustomCmnd[i/2] = 0xE0;
-        else if(ValTemp[i]=='F') CustomCmnd[i/2] = 0xF0;
-        else CustomCmnd[i/2] = 0x00;//fault to handle better
-      }
-      else{
-        if(ValTemp[i]=='0') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x00;
-        else if(ValTemp[i]=='1') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x01;
-        else if(ValTemp[i]=='2') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x02;
-        else if(ValTemp[i]=='3') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x03;
-        else if(ValTemp[i]=='4') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x04;
-        else if(ValTemp[i]=='5') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x05;
-        else if(ValTemp[i]=='6') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x06;
-        else if(ValTemp[i]=='7') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x07;
-        else if(ValTemp[i]=='8') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x08;
-        else if(ValTemp[i]=='9') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x09;
-        else if(ValTemp[i]=='A') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0A;
-        else if(ValTemp[i]=='B') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0B;
-        else if(ValTemp[i]=='C') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0C;
-        else if(ValTemp[i]=='D') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0D;
-        else if(ValTemp[i]=='E') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0E;
-        else if(ValTemp[i]=='F') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0F;
-        else CustomCmnd[i/2] = CustomCmnd[i/2] + 0x00;//fault to handle better
-      }
+    // The command is sent as is: the CRC must be part of it (e.g. 21_0_10_7_4_38_95)
+    int8_t CustomLen = ParseHexFrame(ValTemp.c_str(), ValTemp.length(), CustomCmnd, sizeof(CustomCmnd));
+    if (CustomLen <= 0) {
+      client.publish(topic_EspStatus, "ERROR: custom command must be 1 to 20 hexadecimal bytes, e.g. 2100100704 3895 or 21_0_10_7_4_38_95");
+      return;
     }
   // Purge remaining data on buffer
   while (Serial.available() > 0) Serial.read();
 
   // Send query to stove and wait for it's reply
-  Serial.write(CustomCmnd, sizeof(CustomCmnd));
+  Serial.write(CustomCmnd, CustomLen);
   Serial.flush();
-  delay(50);
-  uint8_t iter_read = 0;
-
 
   // Read what you sent
-  for (uint8_t i = 0; i < sizeof(CustomCmnd); i++){
-    CustomResp[i] = Serial.read();
+  uint8_t EchoL = ReadBytes(CustomResp, CustomLen, SERIAL_TIMEOUT_MS);
+  for (uint8_t i = 0; i < EchoL; i++){
     ValTempCustTx.concat(String(CustomResp[i], HEX));
     ValTempCustTx.concat("_");
   }
   client.publish(topic_Custom_Serial_TX, ValTempCustTx.c_str()); //for testing only
 
-  //read the responsee
-  while(Serial.available() == 0 && iter_read < 4){
-    delay(25);
-    iter_read++;
+  // Read the response: wait for the first byte, then stop after 50 ms of silence or when the buffer is full
+  uint8_t RespL = 0;
+  uint32_t startResp = millis();
+  uint32_t lastByte = startResp;
+  while (RespL < CustomRespLenght) {
+    if (Serial.available() > 0) {
+      CustomResp[RespL++] = Serial.read();
+      lastByte = millis();
+    } else if (RespL > 0 && (millis() - lastByte) >= 50) {
+      break;                                          // frame finished
+    } else if (RespL == 0 && (millis() - startResp) >= SERIAL_TIMEOUT_MS) {
+      break;                                          // no reply at all
+    } else {
+      yield();
+    }
   }
-  iter_read = 0;
-  while (Serial.available() > 0 && iter_read < CustomRespLenght){
-
-    CustomResp[iter_read] = Serial.read();
-    ValTempCustRx.concat(String(CustomResp[iter_read], HEX));
+  for (uint8_t i = 0; i < RespL; i++){
+    ValTempCustRx.concat(String(CustomResp[i], HEX));
     ValTempCustRx.concat("_");
-    iter_read++;
   }
   client.publish(topic_Custom_Serial_RX, ValTempCustRx.c_str()); //for testing only
   }
