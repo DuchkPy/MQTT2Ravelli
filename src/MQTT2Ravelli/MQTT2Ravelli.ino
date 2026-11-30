@@ -27,7 +27,7 @@ const uint8_t ECHO_PIN = 14; //GPIO14 of ESP8266==>D5 for D1 mini
 #include <ESP8266mDNS.h>
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
-#include "CRC16.h" // CRC16/XMODEM
+#include "Crc16.h" // CRC16/XMODEM (file name is case-sensitive on Linux/macOS)
 
 const char* topic_EspStatus = "Ravelli/EspStatus";                                    // topic to return indicate ESP status
 const char* topic_OTAStatus = "Ravelli/OtaStatus";                                    // topic to return indicate OTA status
@@ -152,7 +152,7 @@ void RunOTA() {
   ArduinoOTA.setPort(8266); //comment out to use default value
 
   // Hostname defaults to esp8266-[ChipID]
-  ArduinoOTA.setHostname("esp8266- Ravelli"); //comment out to use default value
+  ArduinoOTA.setHostname("esp8266-ravelli"); //comment out to use default value
 
   // No authentication by default
   // ArduinoOTA.setPassword("admin");
@@ -273,7 +273,7 @@ void loop() {
 
 
 // Function to calculate checksum and return complete frame
-uint8_t GetChkSum(uint8_t frame[], uint8_t length) {
+void GetChkSum(uint8_t frame[], uint8_t length) {
   Crc16 crc;
   crc.clearCrc();
   uint16_t TtlChkSum;
@@ -282,8 +282,6 @@ uint8_t GetChkSum(uint8_t frame[], uint8_t length) {
   // Complete frame
   frame[length - 1] = TtlChkSum >> 0;
   frame[length - 2] = TtlChkSum >> 8;
-
-  return frame[length];
 }
 
 // Function to confirm the checksum of stove response
@@ -308,15 +306,15 @@ bool ConfirmChkSum(uint8_t frame[], uint8_t length) {
 // Function to send a variable message and receive a known reply
 void VarQuery_FixReply(uint8_t Query[], uint8_t QueryL, uint8_t TReply[], uint8_t TReplyL) {
   uint8_t Compt = 0;
-  uint8_t ReceivedHexa[TReplyL];
+  uint8_t ReceivedHexa[(QueryL > TReplyL) ? QueryL : TReplyL]; // holds the echo of the query AND the reply
   uint8_t tag_id_tx = 0;
   String ValTemp_tx = "";
   String ValTemp_rx = "";
 
 
   // Get checksum of request and reply
-  Query[QueryL] = GetChkSum(Query, QueryL);
-  TReply[TReplyL] = GetChkSum(TReply, TReplyL);
+  GetChkSum(Query, QueryL);
+  GetChkSum(TReply, TReplyL);
 
   // Purge remaining data on buffer
   while (Serial.available() > 0) Serial.read();
@@ -391,7 +389,7 @@ void FixQuery_VarReply(uint8_t Query[], uint8_t QueryL) {
 
 // Function to send a known message and receive a known reply
 void FixQuery_FixReply(uint8_t Query[], uint8_t QueryL, uint8_t TReply[], uint8_t TReplyL) {
-  uint8_t ReceivedHexa[TReplyL];
+  uint8_t ReceivedHexa[(QueryL > TReplyL) ? QueryL : TReplyL]; // holds the echo of the query AND the reply
   uint8_t Compt = 0;
   String ValTemp_tx = "";
   String ValTemp_rx = "";
@@ -446,7 +444,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
   for (int i = 0; i < msgLength; i++) {
     ValTemp += ((char)msgPayload[i]);
   }
-  uint8_t ReqValue = ValTemp.toInt();
+  long ReqRaw = ValTemp.toInt();
+  // Anything outside 0..254 becomes 255, which every range check below rejects (no silent wrap-around)
+  uint8_t ReqValue = (ReqRaw < 0 || ReqRaw > 254) ? 255 : (uint8_t)ReqRaw;
   
   /** Get the job done ! **/
   // Action items:
