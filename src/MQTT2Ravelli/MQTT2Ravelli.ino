@@ -14,9 +14,6 @@ const char *mqtt_username = "MQTT username";  // MQTT username
 const char *mqtt_password = "MQTT password";  // MQTT Password
 const int mqtt_port = 1883;                   // MQTT port
 
-// PIN Connection to HC-SR04 to measure hopper fill level (optional)
-const uint8_t TRIGGER_PIN = 12; //GPIO12 of ESP8266==>D6 for D1 mini
-const uint8_t ECHO_PIN = 14; //GPIO14 of ESP8266==>D5 for D1 mini
 
 //*****------------------------------*****//
 // DO NOT MODIFY ANYTHING AFTER THIS LINE //
@@ -105,8 +102,6 @@ const char* topic_ElectronicTemperature_RX = "Ravelli/ElectronicTemperature/Rx";
 const char* topic_Custom_Serial_Cmnd = "Ravelli/CustomCmnd/Cmnd";                     // Topic to request a custom command
 const char* topic_Custom_Serial_TX = "Ravelli/CustomCmnd/Tx";                         // Topic to return messages sent by ESP
 const char* topic_Custom_Serial_RX = "Ravelli/CustomCmnd/Rx";                         // Topic to return messages received by ESP
-const char* topic_HopperLevel = "Ravelli/HopperLevel";                                // Topic to return the fill level of the hopper
-const char* topic_HopperLevel_Cmnd = "Ravelli/HopperLevel/Cmnd";                      // Topic to request the fill level of the hopper
 
 
 WiFiClient MQTT2Ravelli;
@@ -115,8 +110,6 @@ PubSubClient client(MQTT2Ravelli);
 void setup() {
   Serial.begin(4800);
   Serial.swap();
-  pinMode(TRIGGER_PIN, OUTPUT); // Sets the TRIGGER_PIN as an Output for the HC-SR04
-  pinMode(ECHO_PIN, INPUT); // Sets the ECHO_PIN as an Input for the HC-SR04
   connectWiFi();
   client.setServer(mqtt_server, mqtt_port);
   client.setCallback(callback);
@@ -239,24 +232,7 @@ bool connectMQTT() {
   client.subscribe(topic_ExhaustTemperature_Cmnd);
   client.subscribe(topic_ElectronicTemperature_Cmnd);
   client.subscribe(topic_Custom_Serial_Cmnd);
-  client.subscribe(topic_HopperLevel_Cmnd); // was missing: the hopper level could never be requested
   return true;
-}
-
-uint16_t PingSensor() {  // Ultrasonic (Ping) Distance Sensor
-    // Pulse
-    digitalWrite(TRIGGER_PIN, LOW);
-    delayMicroseconds(2);
-    digitalWrite(TRIGGER_PIN, HIGH);
-    delayMicroseconds(10);
-    digitalWrite(TRIGGER_PIN, LOW);
-
-    // End Pulse & Calculate didtance
-    //pulseIn output is us, while 0.017 = sound velocity[cm/us] / 2
-    uint16_t distance = pulseIn(ECHO_PIN, HIGH, 25000) * 0.017; // 25 ms timeout (~4 m): returns 0 when no echo, instead of blocking 1 s //[cm]
-
-    return distance;
-
 }
 
 void loop() {
@@ -1064,17 +1040,6 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     client.publish(topic_EspRestart, "Restarting the ESP");
     delay(1000);
     ESP.restart();
-  }
-  else if (ReqType == topic_HopperLevel_Cmnd) {
-    uint16_t cms = PingSensor();
-    if (cms == 0) {
-      client.publish(topic_EspStatus, "ERROR: no echo from hopper sensor");
-    } else {
-      client.publish(topic_HopperLevel, String(cms).c_str());
-    }
-    //if (cms > 45 and cms < 70){
-    // 
-    //}
   }
   else
     client.publish(topic_EspStatus, "ERROR: request not recognized");

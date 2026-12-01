@@ -62,7 +62,6 @@ Editable source (EasyEDA): [Documentation/EasyEDA/SCH_Mqtt2Ravelli.json](./Docum
 - 1x logic IC, one of: HCF4001BE (4x NOR, powered from 3.3 V, schematic of commit 4328416) or 74ACT00 / 74HCT00 (4x NAND, powered from 5 V, latest schematic). Both are used as two non-inverting buffers (not tested yet)
 - 1x ESP8266, Wemos D1 mini or NodeMCU (not tested yet)
 - 1x 3 wire connector if on a proto board
-- Optional hopper level sensor: 1x HC-SR04 (5 V), 1x JST XH 4 pins (J2), 1x Resistance (R6): 2.2 kΩ and 1x Resistance (R7): 3.3 kΩ (divider on its ECHO pin, see WIRING_FIXES.md)
 
 # Not yet implemented:
 - chrono thermostat
