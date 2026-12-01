@@ -27,7 +27,10 @@ const uint8_t ECHO_PIN = 14; //GPIO14 of ESP8266==>D5 for D1 mini
 #include <ESP8266mDNS.h>
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
-#include "CRC16.h" // CRC16/XMODEM
+#include "Crc16.h" // CRC16/XMODEM (file name is case-sensitive on Linux/macOS)
+
+const uint16_t SERIAL_TIMEOUT_MS = 500;  // Max wait for bytes coming from the stove
+const uint16_t MQTT_RETRY_MS = 5000;     // Delay between two MQTT connection attempts
 
 const char* topic_EspStatus = "Ravelli/EspStatus";                                    // topic to return indicate ESP status
 const char* topic_OTAStatus = "Ravelli/OtaStatus";                                    // topic to return indicate OTA status
@@ -80,7 +83,7 @@ const char* topic_ScrewLoadingRemaining_Cmnd = "Ravelli/ScrewLoadingRemaining/Cm
 const char* topic_ScrewLoadingRemaining_TX = "Ravelli/ScrewLoadingRemaining/Tx";      // Topic to return messages sent by ESP
 const char* topic_ScrewLoadingRemaining_RX = "Ravelli/ScrewLoadingRemaining/Rx";      // Topic to return messages received by ESP
 const char* topic_PartialCounter = "Ravelli/PartialCounter";                          // Topic to return the counter since last maintenance (hr)
-const char* topic_PartialCounter_Cmnd = "Ravelli/PartialCounter_Cmnd";                // Topic to request the counter since last maintenance (hr)
+const char* topic_PartialCounter_Cmnd = "Ravelli/PartialCounter/Cmnd";                // Topic to request the counter since last maintenance (hr)
 const char* topic_PartialCounter_TX = "Ravelli/PartialCounter/Tx";                    // Topic to return messages sent by ESP
 const char* topic_PartialCounter_RX = "Ravelli/PartialCounter/Rx";                    // Topic to return messages received by ESP
 const char* topic_TotalCounter = "Ravelli/TotalCounter";                              // Topic to return the counter since stove installation (hr)
@@ -152,7 +155,7 @@ void RunOTA() {
   ArduinoOTA.setPort(8266); //comment out to use default value
 
   // Hostname defaults to esp8266-[ChipID]
-  ArduinoOTA.setHostname("esp8266- Ravelli"); //comment out to use default value
+  ArduinoOTA.setHostname("esp8266-ravelli"); //comment out to use default value
 
   // No authentication by default
   // ArduinoOTA.setPassword("admin");
@@ -202,18 +205,16 @@ void RunOTA() {
   ArduinoOTA.begin();
 }
 
-void connectMQTT() {
-  while (!client.connected()) {
-    if (client.connect("ESPClient", mqtt_username, mqtt_password)) {
-      // Serial.println("MQTT broker connected");
-      client.publish(topic_EspStatus, "Connected!");
-    } else {
-      // Serial.print("failed with state ");
-      // Serial.println(client.state());
-      // Serial.println("New try in 2 seconds");
-      delay(2000);
-    }
+// One attempt to (re)connect to the MQTT broker. Returns true when connected and subscribed.
+// Not blocking any more: loop() retries every MQTT_RETRY_MS, so OTA stays available when the broker is down.
+bool connectMQTT() {
+  if (!client.connect("ESPClient", mqtt_username, mqtt_password)) {
+    // Serial.print("failed with state ");
+    // Serial.println(client.state());
+    return false;
   }
+  // Serial.println("MQTT broker connected");
+  client.publish(topic_EspStatus, "Connected!");
 
   //Esp Manager topics:
   client.subscribe(topic_EspRestart_Cmnd);
@@ -238,6 +239,8 @@ void connectMQTT() {
   client.subscribe(topic_ExhaustTemperature_Cmnd);
   client.subscribe(topic_ElectronicTemperature_Cmnd);
   client.subscribe(topic_Custom_Serial_Cmnd);
+  client.subscribe(topic_HopperLevel_Cmnd); // was missing: the hopper level could never be requested
+  return true;
 }
 
 uint16_t PingSensor() {  // Ultrasonic (Ping) Distance Sensor
@@ -250,30 +253,107 @@ uint16_t PingSensor() {  // Ultrasonic (Ping) Distance Sensor
 
     // End Pulse & Calculate didtance
     //pulseIn output is us, while 0.017 = sound velocity[cm/us] / 2
-    uint16_t distance = pulseIn(ECHO_PIN, HIGH) * 0.017; //[cm]
+    uint16_t distance = pulseIn(ECHO_PIN, HIGH, 25000) * 0.017; // 25 ms timeout (~4 m): returns 0 when no echo, instead of blocking 1 s //[cm]
 
     return distance;
 
 }
 
 void loop() {
-  
-  uint32_t moment = millis();
+  static uint32_t lastMqttTry = 0;
 
-  while (millis() - moment < 500) {
-    ArduinoOTA.handle();
-    yield();
-  }
+  ArduinoOTA.handle();
 
   if (!client.connected()) {
-    connectMQTT();
+    if (millis() - lastMqttTry >= MQTT_RETRY_MS) {
+      lastMqttTry = millis();
+      connectMQTT();
+    }
+  } else {
+    client.loop();
   }
-  client.loop();
+  yield();
 }
 
 
-// Function to calculate checksum and return complete frame
-uint8_t GetChkSum(uint8_t frame[], uint8_t length) {
+// Read up to n bytes from the serial port, waiting at most timeout_ms in total.
+// Serial.read() returns -1 (= 255 once stored in a uint8_t) when nothing is available,
+// so a slow stove used to be silently read as 0xFF bytes. Returns the number of bytes really read.
+uint8_t ReadBytes(uint8_t buf[], uint8_t n, uint16_t timeout_ms) {
+  uint8_t got = 0;
+  uint32_t start = millis();
+  while (got < n && (millis() - start) < timeout_ms) {
+    if (Serial.available() > 0) {
+      buf[got++] = Serial.read();
+    } else {
+      yield();
+    }
+  }
+  return got;
+}
+
+// The line is shared, so depending on the hardware the ESP may or may not hear its own bytes
+// (with the Q1 / R1 / D1 front end the transistor can stay off while the ESP transmits).
+// A request starts with 0x21 and a reply with 0x11, so the first byte received tells which case we are in.
+// Waits for the first byte, drops the echo if there is one, and leaves a reply untouched. Returns true if an echo was dropped.
+bool SkipEcho(uint8_t Query[], uint8_t QueryL) {
+  uint32_t start = millis();
+  while (Serial.available() == 0 && (millis() - start) < SERIAL_TIMEOUT_MS) yield();
+  if (Serial.available() == 0 || Serial.peek() != Query[0]) return false; // nothing heard, or already the reply
+  uint8_t Echo[QueryL];
+  ReadBytes(Echo, QueryL, SERIAL_TIMEOUT_MS);
+  return true;
+}
+
+// Parse a hexadecimal frame received by MQTT. Two formats are accepted:
+//   - contiguous pairs: "21000701C84C" (even number of digits, upper or lower case)
+//   - separated bytes:  "21_0_7_1_c8_4c_" (the format of the /Tx and /Rx topics, 1 or 2 digits per byte,
+//                       separators: '_' ' ' ',' ':' '-')
+// Returns the number of bytes written to out[], or -1 if the text is empty, invalid or longer than maxOut.
+int8_t ParseHexFrame(const char *txt, unsigned int len, uint8_t out[], uint8_t maxOut) {
+  // Trim surrounding white space
+  while (len > 0 && (txt[len - 1] == ' ' || txt[len - 1] == '\r' || txt[len - 1] == '\n' || txt[len - 1] == '\t')) len--;
+  while (len > 0 && (*txt == ' ' || *txt == '\r' || *txt == '\n' || *txt == '\t')) { txt++; len--; }
+  if (len == 0) return -1;
+
+  bool separated = false;
+  for (unsigned int i = 0; i < len; i++) {
+    if (txt[i] == '_' || txt[i] == ' ' || txt[i] == ',' || txt[i] == ':' || txt[i] == '-') separated = true;
+  }
+  if (!separated && (len % 2) != 0) return -1;
+
+  uint8_t count = 0;
+  uint8_t digits = 0;   // digits of the current byte
+  uint8_t value = 0;
+  for (unsigned int i = 0; i <= len; i++) {
+    char c = (i < len) ? txt[i] : '_'; // virtual separator to flush the last byte
+    int nibble = -1;
+    if (c >= '0' && c <= '9') nibble = c - '0';
+    else if (c >= 'A' && c <= 'F') nibble = c - 'A' + 10;
+    else if (c >= 'a' && c <= 'f') nibble = c - 'a' + 10;
+
+    if (nibble >= 0) {
+      if (digits == 2) return -1;            // 3 digits in a row in separated mode
+      value = (value << 4) | nibble;
+      digits++;
+      if (!separated && digits == 2) {       // contiguous mode: a byte every 2 digits
+        if (count >= maxOut) return -1;
+        out[count++] = value; value = 0; digits = 0;
+      }
+    } else if (separated && (c == '_' || c == ' ' || c == ',' || c == ':' || c == '-')) {
+      if (digits > 0) {
+        if (count >= maxOut) return -1;
+        out[count++] = value; value = 0; digits = 0;
+      }                                      // empty tokens (leading/double separators) are ignored
+    } else if (i < len) {
+      return -1;                             // invalid character
+    }
+  }
+  return (count > 0) ? (int8_t)count : -1;
+}
+
+// Function to calculate checksum and complete the frame (the last 2 bytes of the frame receive the CRC)
+void GetChkSum(uint8_t frame[], uint8_t length) {
   Crc16 crc;
   crc.clearCrc();
   uint16_t TtlChkSum;
@@ -282,8 +362,6 @@ uint8_t GetChkSum(uint8_t frame[], uint8_t length) {
   // Complete frame
   frame[length - 1] = TtlChkSum >> 0;
   frame[length - 2] = TtlChkSum >> 8;
-
-  return frame[length];
 }
 
 // Function to confirm the checksum of stove response
@@ -308,43 +386,42 @@ bool ConfirmChkSum(uint8_t frame[], uint8_t length) {
 // Function to send a variable message and receive a known reply
 void VarQuery_FixReply(uint8_t Query[], uint8_t QueryL, uint8_t TReply[], uint8_t TReplyL) {
   uint8_t Compt = 0;
-  uint8_t ReceivedHexa[TReplyL];
+  uint8_t ReceivedHexa[(QueryL > TReplyL) ? QueryL : TReplyL]; // holds the echo of the query AND the reply
   uint8_t tag_id_tx = 0;
   String ValTemp_tx = "";
   String ValTemp_rx = "";
 
-
   // Get checksum of request and reply
-  Query[QueryL] = GetChkSum(Query, QueryL);
-  TReply[TReplyL] = GetChkSum(TReply, TReplyL);
+  GetChkSum(Query, QueryL);
+  GetChkSum(TReply, TReplyL);
 
   // Purge remaining data on buffer
   while (Serial.available() > 0) Serial.read();
 
-  // Send query to stove and wait for it's reply
+  // Send query to stove
   Serial.write(Query, QueryL);
   Serial.flush();
-  delay(50);
 
-  // Get reply from stove and compare to theoritical reply
-  for (uint8_t i = 0; i < QueryL; i++){
-    ReceivedHexa[i] = Serial.read();
-    ValTemp_tx.concat(String(ReceivedHexa[i], HEX));
+  // Drop the echo of our own bytes if the hardware gives one, and publish what was sent
+  SkipEcho(Query, QueryL);
+  for (uint8_t i = 0; i < QueryL; i++) {
+    ValTemp_tx.concat(String(Query[i], HEX));
     ValTemp_tx.concat("_");
   }
-  if (ReceivedHexa[2] == 0x11 && ReceivedHexa[4] == 0x1){ //RoomTemp
+  // The debug topic is chosen from the query itself (known), not from the echo (may be corrupted)
+  if (Query[2] == 0x11 && Query[4] == 0x1){ //RoomTemp
     client.publish(topic_RoomTemp_TX, ValTemp_tx.c_str()); //for testing only
     tag_id_tx = 1;
   }
-  else if (ReceivedHexa[2] == 0x2 && ReceivedHexa[4] == 0x53){ //SetPointTemp
+  else if (Query[2] == 0x2 && Query[4] == 0x53){ //SetPointTemp
     client.publish(topic_SetpointTemp_TX, ValTemp_tx.c_str()); //for testing only
     tag_id_tx = 2;
   }
-  else if (ReceivedHexa[2] == 0x2 && ReceivedHexa[4] == 0x52){ //HeatingPower
+  else if (Query[2] == 0x2 && Query[4] == 0x52){ //HeatingPower
     client.publish(topic_HeatingPower_TX, ValTemp_tx.c_str()); //for testing only
     tag_id_tx = 3;
   }
-  else if (ReceivedHexa[2] == 0x2 && ReceivedHexa[4] == 0x58){ // FanPower1
+  else if (Query[2] == 0x2 && Query[4] == 0x58){ // FanPower1
     client.publish(topic_FanPower1_TX, ValTemp_tx.c_str()); //for testing only
     tag_id_tx = 4;
   }
@@ -353,13 +430,14 @@ void VarQuery_FixReply(uint8_t Query[], uint8_t QueryL, uint8_t TReply[], uint8_
     tag_id_tx = 0;
   }
 
-
-  for (uint8_t i = 0; i < TReplyL; i++) {
-    ReceivedHexa[i] = Serial.read();
+  // Get reply from stove and compare to theoritical reply
+  uint8_t ReplyL = ReadBytes(ReceivedHexa, TReplyL, SERIAL_TIMEOUT_MS);
+  for (uint8_t i = 0; i < ReplyL; i++) {
     ValTemp_rx.concat(String(ReceivedHexa[i], HEX));
     ValTemp_rx.concat("_");
     if (ReceivedHexa[i] != TReply[i]) Compt++;
   }
+  Compt += TReplyL - ReplyL; // bytes that never arrived count as errors
   if (tag_id_tx == 1) client.publish(topic_RoomTemp_RX, ValTemp_rx.c_str()); //for testing only
   else if (tag_id_tx == 2) client.publish(topic_SetpointTemp_RX, ValTemp_rx.c_str()); //for testing only
   else if (tag_id_tx == 3) client.publish(topic_HeatingPower_RX, ValTemp_rx.c_str()); //for testing only
@@ -375,58 +453,63 @@ void VarQuery_FixReply(uint8_t Query[], uint8_t QueryL, uint8_t TReply[], uint8_
 }
 
 //Function to send a known message and receive a variable reply
-void FixQuery_VarReply(uint8_t Query[], uint8_t QueryL) {
-  uint8_t Compt = 0;
-  uint8_t Escape = 0;
-  String ReplyData = "";
-
+// ReplyL is the expected size of the stove reply (without the echo of the query)
+void FixQuery_VarReply(uint8_t Query[], uint8_t QueryL, uint8_t ReplyL) {
   // Purge remaining data on buffer
   while (Serial.available() > 0) Serial.read();
 
-  // Send query to stove and wait for it's reply
+  // Send query to stove, drop the echo (if any), then wait for the whole reply (instead of a blind delay)
   Serial.write(Query, QueryL);
   Serial.flush();
-  delay(250);
+  SkipEcho(Query, QueryL);
+  uint32_t start = millis();
+  while (Serial.available() < (int)ReplyL && (millis() - start) < SERIAL_TIMEOUT_MS) yield();
 }
 
 // Function to send a known message and receive a known reply
 void FixQuery_FixReply(uint8_t Query[], uint8_t QueryL, uint8_t TReply[], uint8_t TReplyL) {
-  uint8_t ReceivedHexa[TReplyL];
+  uint8_t ReceivedHexa[(QueryL > TReplyL) ? QueryL : TReplyL]; // holds the echo of the query AND the reply
   uint8_t Compt = 0;
   String ValTemp_tx = "";
   String ValTemp_rx = "";
 
+  // Debug topics are chosen from the query itself. (String(x, HEX) is lower case and not zero-padded
+  // on ESP8266, so the previous comparisons with "21_0_7_1_C8_4C_" could never match, and the
+  // dangling 'else' published every OnOff message a second time on EspStatus.)
+  const char *TxTopic = topic_EspStatus;
+  const char *RxTopic = topic_EspStatus;
+  if (Query[2] == 0x07 && Query[3] == 0x01) {        // OnOff
+    TxTopic = topic_OnOff_TX;
+    RxTopic = topic_OnOff_RX;
+  } else if (Query[2] == 0x10 && Query[3] == 0x13) { // FanPower (2nd frame)
+    TxTopic = topic_FanPower2_TX;
+    RxTopic = topic_FanPower2_RX;
+  }
+
   // Purge remaining data on buffer
   while (Serial.available() > 0) Serial.read();
 
-  // Send query to stove and wait for it's reply
+  // Send query to stove
   Serial.write(Query, QueryL);
   Serial.flush();
-  delay(50);
 
-  // Get reply from stove and compare to theoritical reply
-  for (uint8_t i = 0; i < QueryL; i++){
-    ReceivedHexa[i] = Serial.read();
-    ValTemp_tx.concat(String(ReceivedHexa[i], HEX));
+  // Drop the echo of our own bytes if the hardware gives one, and publish what was sent
+  SkipEcho(Query, QueryL);
+  for (uint8_t i = 0; i < QueryL; i++) {
+    ValTemp_tx.concat(String(Query[i], HEX));
     ValTemp_tx.concat("_");
   }
-  if (ValTemp_tx == "21_0_7_1_C8_4C_") client.publish(topic_OnOff_TX, ValTemp_tx.c_str()); //for testing only
-  if (ValTemp_tx == "21_0_10_13_1_A7_87_") client.publish(topic_FanPower2_TX, ValTemp_tx.c_str()); //for testing only
-  else client.publish(topic_EspStatus, ValTemp_tx.c_str()); //for testing only
+  client.publish(TxTopic, ValTemp_tx.c_str()); //for testing only
 
-
-  for (uint8_t i = 0; i < TReplyL; i++){
-    ReceivedHexa[i] = Serial.read();
+  // Get reply from stove and compare to theoritical reply
+  uint8_t ReplyL = ReadBytes(ReceivedHexa, TReplyL, SERIAL_TIMEOUT_MS);
+  for (uint8_t i = 0; i < ReplyL; i++) {
     ValTemp_rx.concat(String(ReceivedHexa[i], HEX));
     ValTemp_rx.concat("_");
-  }
-  if (ValTemp_tx == "21_0_7_1_C8_4C_") client.publish(topic_OnOff_RX, ValTemp_rx.c_str()); //for testing only
-  if (ValTemp_tx == "21_0_10_13_1_A7_87_") client.publish(topic_FanPower2_RX, ValTemp_rx.c_str()); //for testing only
-  else client.publish(topic_EspStatus, ValTemp_rx.c_str()); //for testing only
-
-  for (uint8_t i = 0; i < TReplyL; i++) {
     if (ReceivedHexa[i] != TReply[i]) Compt++;
   }
+  Compt += TReplyL - ReplyL; // bytes that never arrived count as errors
+  client.publish(RxTopic, ValTemp_rx.c_str()); //for testing only
 
   if (Compt == 0) {
     client.publish(topic_EspStatus, "ok");
@@ -446,7 +529,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
   for (int i = 0; i < msgLength; i++) {
     ValTemp += ((char)msgPayload[i]);
   }
-  uint8_t ReqValue = ValTemp.toInt();
+  long ReqRaw = ValTemp.toInt();
+  // Anything outside 0..254 becomes 255, which every range check below rejects (no silent wrap-around)
+  uint8_t ReqValue = (ReqRaw < 0 || ReqRaw > 254) ? 255 : (uint8_t)ReqRaw;
   
   /** Get the job done ! **/
   // Action items:
@@ -505,10 +590,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t TheoricalReply[] = {0x11, 0x00, 0x07, 0x08, 0xAA, 0x00, 0x00};
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
     client.publish(topic_ScrewLoading_TX, ValTemp_tx_call.c_str()); //for testing only
@@ -542,10 +626,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     //11_0_10_7_4_11_0_0_6_c3_34_ ==> before entering eco mode
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
     client.publish(topic_StoveStatus_TX, ValTemp_tx_call.c_str()); //for testing only
@@ -674,10 +757,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t TheoricalReply[] = {0x11, 0x00, 0x01, 0x00, 0x53, 0x1f, 0x07, 0x29, 0xAA, 0x00, 0x00}; //11_0_1_0_53_5_0_0_0_47_19_ ==> asking for 21(or 20)
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -700,10 +782,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t TheoricalReply[] = {0x11, 0x00, 0x01, 0x00, 0x52, 0x05, 0x01, 0x05, 0xAA, 0x00, 0x00};
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -727,10 +808,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t TheoricalReply[] = {0x11, 0x00, 0x01, 0x00, 0x58, 0x22, 0x00, 0x06, 0xAA, 0x00, 0x00};
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -754,10 +834,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t TheoricalReply[] = {0x11, 0x00, 0x10, 0x0b, 0x01, 0xAA, 0x00, 0x00};
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -771,7 +850,7 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     client.publish(topic_ScrewLoadingTime_RX, ValTemp_rx_call.c_str()); //for testing only
 
     if (ConfirmChkSum(Reply, sizeof(TheoricalReply))) {
-      client.publish(topic_ScrewLoadingTime, String(Reply[8], DEC).c_str());
+      client.publish(topic_ScrewLoadingTime, String(Reply[5], DEC).c_str()); // data byte = 0xAA marker of the template
     } else {
       client.publish(topic_EspStatus, "ERROR: incorrect stove response");
     }
@@ -781,10 +860,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t TheoricalReply[] = {0x11, 0x00, 0x10, 0x0a, 0x02, 0x00, 0xAA, 0x00, 0x00};
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
     client.publish(topic_ScrewLoadingRemaining_TX, ValTemp_tx_call.c_str()); //for testing only
@@ -796,7 +874,7 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     client.publish(topic_ScrewLoadingRemaining_RX, ValTemp_rx_call.c_str()); //for testing only
 
     if (ConfirmChkSum(Reply, sizeof(TheoricalReply))) {
-      client.publish(topic_ScrewLoadingRemaining, String(Reply[8], DEC).c_str());
+      client.publish(topic_ScrewLoadingRemaining, String(((Reply[5] & 0xFF) << 8) + (Reply[6] & 0xFF), DEC).c_str()); // 2 data bytes (Reply[7..8] is the CRC)
     } else {
       client.publish(topic_EspStatus, "ERROR: incorrect stove response");
     }
@@ -806,10 +884,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t TheoricalReply[] = {0x11, 0x00, 0x06, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0x00, 0x00};
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -833,10 +910,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t TheoricalReply[] = {0x11, 0x00, 0x06, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0x00, 0x00};
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -860,10 +936,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t TheoricalReply[] = {0x11, 0x00, 0x06, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0x00, 0x00};
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -884,13 +959,12 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
   }
   else if (ReqType == topic_ExhaustTemperature_Cmnd) { // Request temperature of exhaust gases
     uint8_t PreQuery[] = {0x21, 0x00, 0x10, 0x1e, 0x02, 0xE1, 0xB8};
-    uint8_t TheoricalReply[] = {0x11, 0x00, 0x10, 0x1e, 0x02, 0xAA, 0x00, 0x00};
+    uint8_t TheoricalReply[] = {0x11, 0x00, 0x10, 0x1e, 0x02, 0x00, 0xAA, 0x00, 0x00}; // byte 4 = 2 data bytes -> 9-byte reply (was 8: the CRC check could never pass)
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -904,7 +978,7 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     client.publish(topic_ExhaustTemperature_RX, ValTemp_rx_call.c_str()); //for testing only
 
     if (ConfirmChkSum(Reply, sizeof(TheoricalReply))) {
-      client.publish(topic_ExhaustTemperature, String(Reply[8], DEC).c_str());
+      client.publish(topic_ExhaustTemperature, String(((Reply[5] & 0xFF) << 8) + (Reply[6] & 0xFF), DEC).c_str()); // byte order to be confirmed on the stove (see /Rx topic)
     } else {
       client.publish(topic_EspStatus, "ERROR: incorrect stove response");
     }
@@ -914,10 +988,9 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     uint8_t TheoricalReply[] = {0x11, 0x00, 0x10, 0x12, 0x01, 0xAA, 0x00, 0x00};
     uint8_t Reply[sizeof(TheoricalReply)];
 
-    FixQuery_VarReply(PreQuery, sizeof(PreQuery));
-    for (uint8_t i = 0; i < sizeof(PreQuery); i++){
-      Reply[i] = Serial.read();
-      ValTemp_tx_call.concat(String(Reply[i], HEX));
+    FixQuery_VarReply(PreQuery, sizeof(PreQuery), sizeof(TheoricalReply));
+    for (uint8_t i = 0; i < sizeof(PreQuery); i++){ // what was sent (the echo, if any, was dropped by FixQuery_VarReply)
+      ValTemp_tx_call.concat(String(PreQuery[i], HEX));
       ValTemp_tx_call.concat("_");
     }
 
@@ -931,93 +1004,59 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
     client.publish(topic_ElectronicTemperature_RX, ValTemp_rx_call.c_str()); //for testing only
 
     if (ConfirmChkSum(Reply, sizeof(TheoricalReply))) {
-      client.publish(topic_ElectronicTemperature, String(Reply[8], DEC).c_str());
-      // To be divided by 2
+      client.publish(topic_ElectronicTemperature, String(Reply[5] / 2.0, 1).c_str()); // raw value is in half degrees
     } else {
       client.publish(topic_EspStatus, "ERROR: incorrect stove response");
     }
   }
   else if (ReqType == topic_Custom_Serial_Cmnd) { // Send Custom Serial Messages
 
-    //add even check on size of ValTemp
-
-    uint8_t CustomCmnd[(sizeof(ValTemp)/2)]; // # of bytes of the commands
-    uint8_t CustomCmndLenght = sizeof(ValTemp)/2;
-    uint8_t CustomRespLenght = 20; // Max # of bytes of the response
-    uint8_t CustomResp[CustomRespLenght]; 
+    const uint8_t CustomRespLenght = 20; // Max # of bytes of the response (and of the command)
+    uint8_t CustomCmnd[CustomRespLenght];
+    uint8_t CustomResp[CustomRespLenght];
     String ValTempCustTx = "";
     String ValTempCustRx = "";
 
-    for(int i=0; i<sizeof(ValTemp); i++){
-      if(i%2 == 0){
-        if(ValTemp[i]=='0') CustomCmnd[i/2] = 0x00;
-        else if(ValTemp[i]=='1') CustomCmnd[i/2] = 0x10;
-        else if(ValTemp[i]=='2') CustomCmnd[i/2] = 0x20;
-        else if(ValTemp[i]=='3') CustomCmnd[i/2] = 0x30;
-        else if(ValTemp[i]=='4') CustomCmnd[i/2] = 0x40;
-        else if(ValTemp[i]=='5') CustomCmnd[i/2] = 0x50;
-        else if(ValTemp[i]=='6') CustomCmnd[i/2] = 0x60;
-        else if(ValTemp[i]=='7') CustomCmnd[i/2] = 0x70;
-        else if(ValTemp[i]=='8') CustomCmnd[i/2] = 0x80;
-        else if(ValTemp[i]=='9') CustomCmnd[i/2] = 0x90;
-        else if(ValTemp[i]=='A') CustomCmnd[i/2] = 0xA0;
-        else if(ValTemp[i]=='B') CustomCmnd[i/2] = 0xB0;
-        else if(ValTemp[i]=='C') CustomCmnd[i/2] = 0xC0;
-        else if(ValTemp[i]=='D') CustomCmnd[i/2] = 0xD0;
-        else if(ValTemp[i]=='E') CustomCmnd[i/2] = 0xE0;
-        else if(ValTemp[i]=='F') CustomCmnd[i/2] = 0xF0;
-        else CustomCmnd[i/2] = 0x00;//fault to handle better
-      }
-      else{
-        if(ValTemp[i]=='0') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x00;
-        else if(ValTemp[i]=='1') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x01;
-        else if(ValTemp[i]=='2') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x02;
-        else if(ValTemp[i]=='3') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x03;
-        else if(ValTemp[i]=='4') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x04;
-        else if(ValTemp[i]=='5') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x05;
-        else if(ValTemp[i]=='6') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x06;
-        else if(ValTemp[i]=='7') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x07;
-        else if(ValTemp[i]=='8') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x08;
-        else if(ValTemp[i]=='9') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x09;
-        else if(ValTemp[i]=='A') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0A;
-        else if(ValTemp[i]=='B') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0B;
-        else if(ValTemp[i]=='C') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0C;
-        else if(ValTemp[i]=='D') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0D;
-        else if(ValTemp[i]=='E') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0E;
-        else if(ValTemp[i]=='F') CustomCmnd[i/2] = CustomCmnd[i/2] + 0x0F;
-        else CustomCmnd[i/2] = CustomCmnd[i/2] + 0x00;//fault to handle better
-      }
+    // The command is sent as is: the CRC must be part of it (e.g. 21_0_10_7_4_38_95)
+    int8_t CustomLen = ParseHexFrame(ValTemp.c_str(), ValTemp.length(), CustomCmnd, sizeof(CustomCmnd));
+    if (CustomLen <= 0) {
+      client.publish(topic_EspStatus, "ERROR: custom command must be 1 to 20 hexadecimal bytes, e.g. 2100100704 3895 or 21_0_10_7_4_38_95");
+      return;
     }
   // Purge remaining data on buffer
   while (Serial.available() > 0) Serial.read();
 
   // Send query to stove and wait for it's reply
-  Serial.write(CustomCmnd, sizeof(CustomCmnd));
+  Serial.write(CustomCmnd, CustomLen);
   Serial.flush();
-  delay(50);
-  uint8_t iter_read = 0;
 
-
-  // Read what you sent
-  for (uint8_t i = 0; i < sizeof(CustomCmnd); i++){
-    CustomResp[i] = Serial.read();
-    ValTempCustTx.concat(String(CustomResp[i], HEX));
+  // Drop the echo if the hardware gives one, and publish what was sent
+  SkipEcho(CustomCmnd, CustomLen);
+  for (uint8_t i = 0; i < CustomLen; i++){
+    ValTempCustTx.concat(String(CustomCmnd[i], HEX));
     ValTempCustTx.concat("_");
   }
   client.publish(topic_Custom_Serial_TX, ValTempCustTx.c_str()); //for testing only
 
-  //read the responsee
-  while(Serial.available() == 0 && iter_read < 4){
-    delay(25);
-    iter_read++;
+  // Read the response: wait for the first byte, then stop after 50 ms of silence or when the buffer is full
+  uint8_t RespL = 0;
+  uint32_t startResp = millis();
+  uint32_t lastByte = startResp;
+  while (RespL < CustomRespLenght) {
+    if (Serial.available() > 0) {
+      CustomResp[RespL++] = Serial.read();
+      lastByte = millis();
+    } else if (RespL > 0 && (millis() - lastByte) >= 50) {
+      break;                                          // frame finished
+    } else if (RespL == 0 && (millis() - startResp) >= SERIAL_TIMEOUT_MS) {
+      break;                                          // no reply at all
+    } else {
+      yield();
+    }
   }
-  iter_read = 0;
-  while (Serial.available() > 0 && iter_read < CustomRespLenght){
-
-    CustomResp[iter_read] = Serial.read();
-    ValTempCustRx.concat(String(CustomResp[iter_read], HEX));
+  for (uint8_t i = 0; i < RespL; i++){
+    ValTempCustRx.concat(String(CustomResp[i], HEX));
     ValTempCustRx.concat("_");
-    iter_read++;
   }
   client.publish(topic_Custom_Serial_RX, ValTempCustRx.c_str()); //for testing only
   }
@@ -1028,7 +1067,11 @@ void callback(char *msgTopic, byte *msgPayload, unsigned int msgLength) {
   }
   else if (ReqType == topic_HopperLevel_Cmnd) {
     uint16_t cms = PingSensor();
-    client.publish(topic_HopperLevel, String(cms).c_str());
+    if (cms == 0) {
+      client.publish(topic_EspStatus, "ERROR: no echo from hopper sensor");
+    } else {
+      client.publish(topic_HopperLevel, String(cms).c_str());
+    }
     //if (cms > 45 and cms < 70){
     // 
     //}
